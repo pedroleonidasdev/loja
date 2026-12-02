@@ -11,6 +11,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -73,8 +74,10 @@ public class DespesaService {
                 .dataVencimento(!movimentoDeCaixa && parcelas.isEmpty() ? request.dataVencimento() : null)
                 .usuario(usuarioLogado)
                 // só vincula ao caixa quando o dinheiro realmente sai/entra da gaveta —
-                // isso é o que a conferência de caixa em Relatórios usa depois
-                .caixa(formaPagamento == FormaPagamento.DINHEIRO ? caixaAberto.orElse(null) : null)
+                // isso é o que a conferência de caixa em Relatórios usa depois.
+                // DESPESA em dinheiro só conta se foi paga na hora (ver mexeNaGaveta).
+                .caixa(mexeNaGaveta(request.tipo(), formaPagamento, parcelas, request.dataVencimento())
+                        ? caixaAberto.orElse(null) : null)
                 // Integer.valueOf() nos dois lados do ternário: se misturar int com Integer
                 // aqui, o Java sempre faz unboxing do lado Integer (mesmo quando não é o
                 // escolhido em tempo de execução) — se vier null (à vista, sem parcelas), estoura NPE.
@@ -125,7 +128,39 @@ public class DespesaService {
         despesa.getParcelas().clear();
         despesa.getParcelas().addAll(parcelas);
 
+        // recalcula o vínculo com o caixa: se a edição fez o lançamento deixar de mexer na
+        // gaveta (ex.: Dinheiro -> PIX), desvincula do caixa — senão a conferência continuava
+        // descontando esse valor da gaveta. Se passou a mexer e ainda não tinha caixa, vincula
+        // ao caixa aberto (se houver). Quem já está vinculado continua no caixa original.
+        boolean mexe = mexeNaGaveta(despesa.getTipo(), formaPagamento, parcelas, request.dataVencimento());
+        if (!mexe) {
+            despesa.setCaixa(null);
+        } else if (despesa.getCaixa() == null) {
+            despesa.setCaixa(caixaService.buscarCaixaAberto().orElse(null));
+        }
+
         return despesaRepository.save(despesa);
+    }
+
+    /**
+     * Diz se o lançamento mexe fisicamente na gaveta do caixa (e portanto entra na conferência
+     * de "esperado na gaveta"). SANGRIA/SUPRIMENTO sempre mexem. DESPESA só mexe quando é paga
+     * na hora em dinheiro: à vista, sem parcelas e sem vencimento futuro. Conta a pagar
+     * (parcelada ou com vencimento depois de hoje) não tirou dinheiro da gaveta ainda.
+     */
+    private boolean mexeNaGaveta(TipoDespesa tipo, FormaPagamento forma, List<Parcela> parcelas,
+                                 LocalDate dataVencimento) {
+        if (forma != FormaPagamento.DINHEIRO) {
+            return false;
+        }
+        if (tipo != TipoDespesa.DESPESA) {
+            return true;
+        }
+        if (parcelas != null && !parcelas.isEmpty()) {
+            return false;
+        }
+        LocalDate hojeBrasilia = LocalDateTime.now(ZoneOffset.UTC).minusHours(3).toLocalDate();
+        return dataVencimento == null || !dataVencimento.isAfter(hojeBrasilia);
     }
 
     /**
