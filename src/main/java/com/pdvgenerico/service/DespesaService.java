@@ -11,7 +11,9 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,6 +22,8 @@ import java.util.Optional;
 @Service
 @RequiredArgsConstructor
 public class DespesaService {
+
+    private static final ZoneId FUSO_LOJA = ZoneId.of("America/Sao_Paulo");
 
     private final DespesaRepository despesaRepository;
     private final CaixaService caixaService;
@@ -59,6 +63,9 @@ public class DespesaService {
 
         List<Parcela> parcelas = construirParcelas(request.parcelas());
 
+        LocalDate vencimento = !movimentoDeCaixa && parcelas.isEmpty() ? request.dataVencimento() : null;
+        boolean saiDaGaveta = saiDaGaveta(movimentoDeCaixa, formaPagamento, vencimento);
+
         Despesa despesa = Despesa.builder()
                 .tipo(request.tipo())
                 .categoria(request.categoria())
@@ -70,11 +77,12 @@ public class DespesaService {
                 // só faz sentido preencher pra DESPESA à vista — pra parcelada, o vencimento
                 // é por parcela (Parcela.dataVencimento); pra sangria/suprimento não existe
                 // "vencimento", então ignoramos o que vier no request.
-                .dataVencimento(!movimentoDeCaixa && parcelas.isEmpty() ? request.dataVencimento() : null)
+                .dataVencimento(vencimento)
                 .usuario(usuarioLogado)
-                // só vincula ao caixa quando o dinheiro realmente sai/entra da gaveta —
-                // isso é o que a conferência de caixa em Relatórios usa depois
-                .caixa(formaPagamento == FormaPagamento.DINHEIRO ? caixaAberto.orElse(null) : null)
+                // só vincula ao caixa quando o dinheiro realmente sai/entra da gaveta agora —
+                // isso é o que a conferência de caixa em Relatórios usa depois. Conta a pagar
+                // com vencimento futuro (ex: salário dia 05 lançado dia 01) ainda não saiu.
+                .caixa(saiDaGaveta ? caixaAberto.orElse(null) : null)
                 // Integer.valueOf() nos dois lados do ternário: se misturar int com Integer
                 // aqui, o Java sempre faz unboxing do lado Integer (mesmo quando não é o
                 // escolhido em tempo de execução) — se vier null (à vista, sem parcelas), estoura NPE.
@@ -87,8 +95,10 @@ public class DespesaService {
 
     /**
      * Corrige categoria, fornecedor, descrição, valor, forma de pagamento e
-     * parcelamento de um lançamento já registrado. O tipo do lançamento e o
-     * vínculo com o caixa em que foi aberto não mudam aqui — ver EditarDespesaRequest.
+     * parcelamento de um lançamento já registrado. O tipo do lançamento não muda aqui
+     * — ver EditarDespesaRequest. O vínculo com o caixa é recalculado: se o lançamento
+     * passou a ser uma conta a pagar (vencimento futuro) ou deixou de ser em dinheiro,
+     * ele sai do caixa em que foi lançado e a conferência daquele caixa se corrige.
      */
     @Transactional
     public Despesa editar(Long id, EditarDespesaRequest request) {
@@ -118,6 +128,17 @@ public class DespesaService {
         // mesmo cuidado do registrar(): Integer.valueOf() nos dois lados evita NPE
         // de unboxing quando request.numeroParcelas() vem null (à vista).
         despesa.setNumeroParcelas(!parcelas.isEmpty() ? Integer.valueOf(parcelas.size()) : request.numeroParcelas());
+
+        if (!movimentoDeCaixa) {
+            boolean saiDaGaveta = saiDaGaveta(false, formaPagamento, despesa.getDataVencimento());
+            if (!saiDaGaveta) {
+                // conta a pagar ou pagamento fora da gaveta: não pode contar na conferência
+                despesa.setCaixa(null);
+            } else if (despesa.getCaixa() == null && lancadoHoje(despesa)) {
+                // corrigiu o vencimento/forma no mesmo dia: volta pro caixa aberto
+                despesa.setCaixa(caixaService.buscarCaixaAberto().orElse(null));
+            }
+        }
 
         // limpa a coleção existente em vez de trocar a referência: é o jeito
         // seguro de fazer o Hibernate apagar as linhas antigas de despesa_parcelas
@@ -163,6 +184,28 @@ public class DespesaService {
 
         parcela.setPago(pago);
         return despesaRepository.save(despesa);
+    }
+
+    /**
+     * O dinheiro sai (ou entra) da gaveta agora? Sangria/suprimento sempre sim.
+     * Despesa só se for em DINHEIRO e não for uma conta a pagar com vencimento
+     * futuro — essas ainda não foram pagas, então não entram na conferência do caixa.
+     */
+    private boolean saiDaGaveta(boolean movimentoDeCaixa, FormaPagamento forma, LocalDate vencimento) {
+        if (forma != FormaPagamento.DINHEIRO) {
+            return false;
+        }
+        if (movimentoDeCaixa) {
+            return true;
+        }
+        boolean contaAPagar = vencimento != null && vencimento.isAfter(LocalDate.now(FUSO_LOJA));
+        return !contaAPagar;
+    }
+
+    private boolean lancadoHoje(Despesa despesa) {
+        // dataHora é gravada em UTC (ver registrar)
+        LocalDate dia = despesa.getDataHora().atOffset(ZoneOffset.UTC).atZoneSameInstant(FUSO_LOJA).toLocalDate();
+        return dia.equals(LocalDate.now(FUSO_LOJA));
     }
 
     private List<Parcela> construirParcelas(List<ParcelaRequest> parcelasRequest) {
