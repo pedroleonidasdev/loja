@@ -101,6 +101,17 @@ public class VendaService {
     }
 
     private Venda registrar(VendaRequest request, Usuario usuarioLogado, LocalDateTime dataHora, boolean notificar) {
+        // Trava os produtos da venda antes de conferir/baixar o estoque (veja ProdutoRepository).
+        java.util.Set<Long> idsProdutos = new java.util.TreeSet<>();
+        for (VendaRequest.ItemVendaRequest itemReq : request.itens()) {
+            if (itemReq.produtoId() != null) {
+                idsProdutos.add(itemReq.produtoId());
+            }
+        }
+        if (!idsProdutos.isEmpty()) {
+            produtoRepository.bloquearParaAtualizacao(idsProdutos);
+        }
+
         List<ItemVenda> itens = new ArrayList<>();
         BigDecimal subtotal = BigDecimal.ZERO;
 

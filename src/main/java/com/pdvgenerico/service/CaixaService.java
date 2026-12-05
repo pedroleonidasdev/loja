@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -113,7 +114,7 @@ public class CaixaService {
 
         notificacaoService.notificarAdmins(
                 "Caixa aberto",
-                usuarioLogado.getNome() + " abriu o caixa com R$ " + request.valorInicial(),
+                usuarioLogado.getNome() + " abriu o caixa com " + formatarReais(request.valorInicial()),
                 "/pdv",
                 null // notifica todo ADMIN, inclusive quem fez a acao
         );
@@ -155,7 +156,7 @@ public class CaixaService {
 
         notificacaoService.notificarAdmins(
                 "Abertura de caixa corrigida",
-                usuarioLogado.getNome() + " corrigiu o valor de abertura de R$ " + anterior + " para R$ " + novo,
+                usuarioLogado.getNome() + " corrigiu o valor de abertura de " + formatarReais(anterior) + " para " + formatarReais(novo),
                 "/relatorios",
                 usuarioLogado.getId()
         );
@@ -178,7 +179,7 @@ public class CaixaService {
 
         notificacaoService.notificarAdmins(
                 "Caixa fechado",
-                usuarioLogado.getNome() + " fechou o caixa com R$ " + request.valorFinal(),
+                usuarioLogado.getNome() + " fechou o caixa com " + formatarReais(request.valorFinal()),
                 "/relatorios",
                 null // notifica todo ADMIN, inclusive quem fez a acao
         );
@@ -229,5 +230,15 @@ public class CaixaService {
         );
 
         return caixaSalvo;
+    }
+
+    /** 1234.5 -> "R$ 1.234,50" (formato brasileiro, igual ao da notificação de venda). */
+    private static String formatarReais(BigDecimal valor) {
+        if (valor == null) {
+            return "R$ 0,00";
+        }
+        String[] partes = valor.setScale(2, RoundingMode.HALF_UP).toPlainString().split("\\.");
+        String inteiro = partes[0].replaceAll("\\B(?=(\\d{3})+(?!\\d))", ".");
+        return "R$ " + inteiro + "," + partes[1];
     }
 }

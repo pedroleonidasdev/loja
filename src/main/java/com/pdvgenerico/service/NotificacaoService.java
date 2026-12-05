@@ -6,6 +6,7 @@ import com.pdvgenerico.model.PushSubscription;
 import com.pdvgenerico.model.Usuario;
 import com.pdvgenerico.repository.PushSubscriptionRepository;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import nl.martijndwars.webpush.Notification;
 import nl.martijndwars.webpush.PushService;
 import nl.martijndwars.webpush.Subscription;
@@ -14,7 +15,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.net.URI;
 import java.security.GeneralSecurityException;
@@ -22,6 +27,10 @@ import java.security.Security;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Envia notificações push (Web Push / VAPID) para o navegador/celular dos
@@ -38,14 +47,26 @@ public class NotificacaoService {
     private final PushSubscriptionRepository pushSubscriptionRepository;
     private final PushService pushService;
     private final boolean configurado;
+    private final TransactionTemplate transacao;
+
+    // Os envios rodam FORA da transação da venda/caixa e em no máximo 2 threads: a venda não espera
+    // o serviço de push do navegador e as notificações usam no máximo 2 das conexões do banco.
+    private final ThreadPoolExecutor executor = new ThreadPoolExecutor(
+            2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(200), runnable -> {
+                Thread thread = new Thread(runnable, "push-notificacoes");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     public NotificacaoService(
             PushSubscriptionRepository pushSubscriptionRepository,
+            PlatformTransactionManager transactionManager,
             @Value("${app.vapid.public-key:}") String vapidPublicKey,
             @Value("${app.vapid.private-key:}") String vapidPrivateKey,
             @Value("${app.vapid.subject:mailto:contato@lojapresentededeus.com.br}") String vapidSubject
     ) throws GeneralSecurityException {
         this.pushSubscriptionRepository = pushSubscriptionRepository;
+        this.transacao = new TransactionTemplate(transactionManager);
         this.configurado = !vapidPublicKey.isBlank() && !vapidPrivateKey.isBlank();
 
         Security.addProvider(new BouncyCastleProvider());
@@ -59,6 +80,11 @@ public class NotificacaoService {
         } else {
             this.pushService = null;
         }
+    }
+
+    @PreDestroy
+    void encerrarEnvios() {
+        executor.shutdown();
     }
 
     @PostConstruct
@@ -115,9 +141,36 @@ public class NotificacaoService {
      * informado, as inscrições desse usuário ficam de fora (hoje as chamadas
      * passam null: todo ADMIN recebe, inclusive quem fez a ação).
      */
-    @Transactional
     public void notificarAdmins(String titulo, String corpo, String url, Long usuarioIgnorarId) {
-        dispararParaAdmins(titulo, corpo, url, usuarioIgnorarId);
+        if (!configurado) {
+            return;
+        }
+        // Dentro de uma venda/abertura de caixa: só envia DEPOIS que a transação for confirmada
+        // (se der erro e desfizer, ninguém é avisado de algo que não aconteceu).
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    agendarEnvio(titulo, corpo, url, usuarioIgnorarId);
+                }
+            });
+        } else {
+            agendarEnvio(titulo, corpo, url, usuarioIgnorarId);
+        }
+    }
+
+    private void agendarEnvio(String titulo, String corpo, String url, Long usuarioIgnorarId) {
+        try {
+            executor.execute(() -> {
+                try {
+                    transacao.executeWithoutResult(status -> dispararParaAdmins(titulo, corpo, url, usuarioIgnorarId));
+                } catch (Exception e) {
+                    log.warn("Push '{}': falha ao enviar em segundo plano: {}", titulo, e.getMessage());
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            log.warn("Push '{}': fila de envios cheia, notificação descartada.", titulo);
+        }
     }
 
     /** Dispara uma notificação de teste para todos os ADMINs e devolve o que aconteceu com cada inscrição. */

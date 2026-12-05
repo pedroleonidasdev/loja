@@ -27,6 +27,22 @@ public class TrocaService {
 
     @Transactional
     public Troca registrarTroca(TrocaRequest request, Usuario usuarioLogado) {
+        // Trava os produtos da troca (devolvidos e novos) antes de mexer no estoque (veja ProdutoRepository).
+        java.util.Set<Long> idsProdutos = new java.util.TreeSet<>();
+        for (TrocaRequest.ItemTrocaRequest itemReq : request.itensDevolvidos()) {
+            if (itemReq.produtoId() != null) {
+                idsProdutos.add(itemReq.produtoId());
+            }
+        }
+        for (TrocaRequest.ItemTrocaRequest itemReq : request.itensNovos()) {
+            if (itemReq.produtoId() != null) {
+                idsProdutos.add(itemReq.produtoId());
+            }
+        }
+        if (!idsProdutos.isEmpty()) {
+            produtoRepository.bloquearParaAtualizacao(idsProdutos);
+        }
+
         List<ItemTroca> itens = new ArrayList<>();
 
         Troca troca = Troca.builder()
